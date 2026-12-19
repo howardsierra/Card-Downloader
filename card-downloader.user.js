@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Open-Definition Card Downloader (Janitor + Saucepan)
 // @namespace    https://github.com/howardsierra/card-downloader
-// @version      1.1.0
+// @version      1.2.0
 // @description  Adds a "Download card" button to Janitor AI and Saucepan character pages. It only works when the creator left the definition OPEN. Saves a SillyTavern-ready PNG (Character Card V2) or JSON.
 // @match        https://janitorai.com/*
 // @match        https://www.janitorai.com/*
@@ -399,6 +399,107 @@
       }
     } catch (_) { /* some managers block this; we fall back below */ }
 
+    // On iPhone (the Userscripts extension) and with some other managers, this
+    // script runs apart from the page, so the hook above can't see the page's
+    // requests. A tiny helper placed in the page itself can. It only notes the
+    // site's own login token in an attribute on the page, for this script to read.
+    try {
+      const helper = function () {
+        var note = function (v) {
+          var m = /^Bearer\s+(.+)$/i.exec(String(v || ''));
+          if (m) document.documentElement.setAttribute('data-odcd-token', m[1].trim());
+        };
+        var grab = function (h) {
+          try {
+            if (!h) return;
+            if (typeof h.get === 'function') { note(h.get('authorization')); return; }
+            if (Array.isArray(h)) { h.forEach(function (x) { if (/^authorization$/i.test(x[0])) note(x[1]); }); return; }
+            for (var k in h) if (/^authorization$/i.test(k)) note(h[k]);
+          } catch (e) { /* ignore */ }
+        };
+        var sameSite = function (u) { try { return new URL(u, location.href).origin === location.origin; } catch (e) { return false; } };
+        var f = window.fetch;
+        if (f && !f.__odcd) {
+          var w = function (input, init) {
+            var u = typeof input === 'string' ? input : (input && input.url) || '';
+            if (sameSite(u)) { grab(init && init.headers); if (input && typeof input === 'object') grab(input.headers); }
+            return f.apply(this, arguments);
+          };
+          w.__odcd = 1; window.fetch = w;
+        }
+        var X = window.XMLHttpRequest && window.XMLHttpRequest.prototype;
+        if (X && !X.__odcd) {
+          var o = X.open, sh = X.setRequestHeader;
+          X.open = function (m, u) { this.__odcdSame = sameSite(u); return o.apply(this, arguments); };
+          X.setRequestHeader = function (k, v) { if (this.__odcdSame && /^authorization$/i.test(k)) note(v); return sh.apply(this, arguments); };
+          X.__odcd = 1;
+        }
+      };
+      const inject = () => {
+        try {
+          const el = document.createElement('script');
+          el.textContent = '(' + helper.toString() + ')();';
+          (document.head || document.documentElement).appendChild(el);
+          el.remove();
+        } catch (_) { /* the page may block inline scripts; other methods below */ }
+      };
+      // Very early on, the page may not have its <html> element yet. Wait for it.
+      if (document.documentElement) inject();
+      else {
+        const mo = new MutationObserver(() => { if (document.documentElement) { mo.disconnect(); inject(); } });
+        mo.observe(document, { childList: true });
+      }
+    } catch (_) { /* other methods below */ }
+
+    function pageToken() {
+      try { return document.documentElement.getAttribute('data-odcd-token') || ''; } catch (_) { return ''; }
+    }
+
+    /** Look through the site's saved data (storage and cookies) for things that look like a login token. */
+    function storageTokens() {
+      const out = [];
+      const add = (t) => {
+        t = str(t).trim().replace(/^"(.*)"$/, '$1').replace(/^Bearer\s+/i, '');
+        if (t.length >= 16 && t.length <= 4096 && !/\s/.test(t) && !out.includes(t)) out.push(t);
+      };
+      const skip = /refresh|csrf|xsrf|push|fcm|device|analytics|_ga|consent|odcd_/i;
+      const dig = (v, depth) => {
+        if (depth > 4 || v == null) return;
+        if (typeof v === 'string') {
+          const t = v.trim();
+          if (/^eyJ[\w-]+\.[\w-]+\.[\w-]+$/.test(t)) add(t);
+          else if (/^[[{]/.test(t)) { try { dig(JSON.parse(t), depth + 1); } catch (_) { /* not JSON */ } }
+          return;
+        }
+        if (typeof v === 'object') {
+          for (const k of Object.keys(v)) {
+            const val = v[k];
+            if (typeof val === 'string' && /token|jwt|bearer/i.test(k) && !skip.test(k)) add(val);
+            else dig(val, depth + 1);
+          }
+        }
+      };
+      const look = (k, v) => {
+        if (!v || skip.test(k)) return;
+        if (/token|auth|session|jwt/i.test(k) && !/^[[{]/.test(v.trim())) add(v);
+        dig(v, 0);
+      };
+      for (const name of ['localStorage', 'sessionStorage']) {
+        try {
+          const st = window[name];
+          for (let i = 0; i < st.length; i++) { const k = st.key(i); look(k, st.getItem(k)); }
+        } catch (_) { /* storage blocked */ }
+      }
+      for (const c of (document.cookie || '').split('; ')) {
+        const eq = c.indexOf('=');
+        if (eq < 0) continue;
+        let v = c.slice(eq + 1);
+        try { v = decodeURIComponent(v); } catch (_) { /* keep raw */ }
+        look(c.slice(0, eq), v);
+      }
+      return out;
+    }
+
     /** Janitor keeps a Supabase session in sb-*-auth-token cookies (sometimes split into .0/.1 parts). */
     function janitorCookieToken() {
       const extract = (raw) => {
@@ -428,34 +529,71 @@
       return '';
     }
 
-    function token(site) {
-      if (site === 'janitor') return janitorCookieToken() || sniffedToken;
-      return sniffedToken;
+    const LOGIN_KEY = 'odcd_saucepan_token';
+    let workingToken = '';
+
+    class AuthError extends Error {}
+
+    /** Every login token we could find, best guess first. */
+    function candidates(site) {
+      const list = [];
+      const add = (t) => { if (t && !list.includes(t)) list.push(t); };
+      add(workingToken);
+      if (site === 'janitor') add(janitorCookieToken());
+      add(sniffedToken);
+      add(pageToken());
+      if (site === 'saucepan') { try { add(localStorage.getItem(LOGIN_KEY)); } catch (_) { /* */ } }
+      storageTokens().forEach(add);
+      return list.slice(0, 8);
     }
 
     /** The page sends its first logged-in request a moment after it loads. Give it a few seconds. */
     async function waitForToken(site, ms) {
+      const ready = () => workingToken || sniffedToken || pageToken() || (site === 'janitor' && janitorCookieToken());
       const until = Date.now() + ms;
-      while (!token(site) && Date.now() < until) await new Promise((r) => setTimeout(r, 250));
-      return token(site);
+      while (!ready() && Date.now() < until) await new Promise((r) => setTimeout(r, 250));
     }
 
     async function getJson(path, site) {
-      const headers = { Accept: 'application/json' };
-      const t = await waitForToken(site, site === 'saucepan' ? 8000 : 1500);
-      if (t) headers.Authorization = `Bearer ${t}`;
-      if (site === 'saucepan') headers['x-saucepan-client-version'] = '1';
-      const r = await fetch(path, { credentials: 'include', headers });
-      let data = null;
-      try { data = await r.json(); } catch (_) { /* not JSON */ }
-      if (!r.ok) {
-        const msg = (data && data.error && (data.error.message || data.error)) || '';
-        if (r.status === 401 || r.status === 403) {
-          throw new Error(`The site refused the request (HTTP ${r.status}). Make sure you're logged in, then reload the page and try again.${msg ? ' ' + msg : ''}`);
-        }
-        throw new Error(`HTTP ${r.status} from ${path}${msg ? ': ' + msg : ''}`);
+      await waitForToken(site, site === 'saucepan' ? 5000 : 1500);
+      const toks = candidates(site);
+      let last = null;
+      // Try each token we found. Last, try with no token (cookies only).
+      for (const t of [...toks, '']) {
+        const headers = { Accept: 'application/json' };
+        if (t) headers.Authorization = `Bearer ${t}`;
+        if (site === 'saucepan') headers['x-saucepan-client-version'] = '1';
+        const r = await fetch(path, { credentials: 'include', headers });
+        let data = null;
+        try { data = await r.json(); } catch (_) { /* not JSON */ }
+        if (r.ok) { if (t) workingToken = t; return data; }
+        last = { status: r.status, data };
+        if (r.status !== 401 && r.status !== 403) break;
       }
-      return data;
+      const msg = (last.data && last.data.error && (last.data.error.message || last.data.error)) || '';
+      if (last.status === 401 || last.status === 403) {
+        const err = new AuthError(`The site says you're not logged in (HTTP ${last.status}; tried ${toks.length} saved login${toks.length === 1 ? '' : 's'}).${msg ? ' ' + msg : ''}`);
+        err.site = site;
+        throw err;
+      }
+      throw new Error(`HTTP ${last.status} from ${path}${msg ? ': ' + msg : ''}`);
+    }
+
+    /** Last resort: log in to Saucepan directly. Your handle and password go only to saucepan.ai. */
+    async function saucepanLogin(handle, password) {
+      const r = await fetch('/api/v1/auth/sign_in_password', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'x-saucepan-client-version': '1' },
+        body: JSON.stringify({ handle: str(handle).trim(), password: str(password) }),
+      });
+      let data = {};
+      try { data = await r.json(); } catch (_) { /* */ }
+      if (!r.ok) throw new Error((data && data.error && (data.error.message || data.error)) || `Login failed (HTTP ${r.status})`);
+      const t = data && (data.token || data.access_token || data.session_token || data.sessionToken);
+      if (!t) throw new Error('Login worked, but Saucepan sent back no token.');
+      workingToken = t;
+      try { localStorage.setItem(LOGIN_KEY, t); } catch (_) { /* */ }
     }
 
     // --- Step 1: check only whether the definition is open. ---
@@ -522,7 +660,7 @@
     }
 
     // --- UI ---
-    let panel, statusEl, pngBtn, jsonBtn, current = null, state = null;
+    let panel, statusEl, pngBtn, jsonBtn, loginForm, current = null, state = null;
 
     function ensurePanel() {
       if (panel && document.body.contains(panel)) return;
@@ -538,22 +676,47 @@
           #odcd-panel button:disabled{opacity:.45;cursor:not-allowed}
           #odcd-panel .t{font-weight:600;margin-bottom:2px}
           #odcd-panel .s{opacity:.85;word-wrap:break-word}
+          #odcd-panel .hint{opacity:.85}
+          #odcd-panel .lg{margin-top:8px;border-top:1px solid #444;padding-top:6px}
+          #odcd-panel input{display:block;width:100%;box-sizing:border-box;margin-top:6px;padding:8px;font-size:16px;border-radius:6px;border:1px solid #666;background:#111;color:#fff}
         </style>
         <div class="t">Card Downloader</div>
         <div class="s"></div>
-        <button data-k="png" disabled>Download PNG</button><button data-k="json" disabled>JSON</button><button data-k="retry" title="Check again">↻</button>`;
+        <button data-k="png" disabled>Download PNG</button><button data-k="json" disabled>JSON</button><button data-k="retry" title="Check again">↻</button>
+        <form class="lg" hidden>
+          <div class="hint">Log in to Saucepan for the downloader. Your details are sent only to saucepan.ai.</div>
+          <input name="h" placeholder="Handle" autocomplete="username" autocapitalize="off" autocorrect="off">
+          <input name="p" type="password" placeholder="Password" autocomplete="current-password">
+          <button type="submit">Log in</button>
+        </form>`;
       statusEl = panel.querySelector('.s');
       pngBtn = panel.querySelector('[data-k=png]');
       jsonBtn = panel.querySelector('[data-k=json]');
       pngBtn.onclick = () => download('png');
       jsonBtn.onclick = () => download('json');
       panel.querySelector('[data-k=retry]').onclick = () => { current = null; onRoute(); };
+      loginForm = panel.querySelector('.lg');
+      loginForm.onsubmit = async (ev) => {
+        ev.preventDefault();
+        const btn = loginForm.querySelector('button');
+        btn.disabled = true;
+        statusEl.textContent = 'Logging in…';
+        try {
+          await saucepanLogin(loginForm.h.value, loginForm.p.value);
+          loginForm.p.value = '';
+          loginForm.hidden = true;
+          current = null; onRoute();
+        } catch (e) {
+          statusEl.textContent = '⚠️ ' + (e && e.message ? e.message : e);
+        } finally { btn.disabled = false; }
+      };
       document.body.appendChild(panel);
     }
 
-    function setStatus(text, enabled) {
+    function setStatus(text, enabled, showLogin) {
       ensurePanel();
       statusEl.textContent = text;
+      loginForm.hidden = !showLogin;
       pngBtn.disabled = jsonBtn.disabled = !enabled;
     }
 
@@ -572,7 +735,8 @@
         else setStatus('🔒 Closed definition. Downloading is disabled for this character.', false);
       } catch (e) {
         if (current !== key) return;
-        setStatus('⚠️ ' + (e && e.message ? e.message : e), false);
+        const needLogin = e instanceof AuthError && e.site === 'saucepan';
+        setStatus('⚠️ ' + (e && e.message ? e.message : e) + (needLogin ? ' You can log in below.' : ''), false, needLogin);
       }
     }
 

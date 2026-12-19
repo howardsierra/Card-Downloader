@@ -21,7 +21,7 @@ function png1x1() {
 }
 function frag(text, mask = 99) { return { mask, fragments: [{ key: 0 ^ mask, proof: C.fragmentProof(mask, 0, text), text }, { key: 5, proof: 0, text: 'decoy' }] }; }
 
-async function run(site, open) {
+async function run(site, open, opts = {}) {
   const browser = await chromium.launch();
   const ctx = await browser.newContext({ acceptDownloads: true });
   const hits = [];
@@ -35,19 +35,26 @@ async function run(site, open) {
       return json({ id: JID, name: 'Mira', showdefinition: open, personality: open ? 'Mira def' : '', scenario: '', first_message: 'Hi', avatar: 'm.webp' });
     }
     if (url.includes(`/api/v2/companions/${SID}`)) {
-      if (auth !== 'Bearer site-token') return route.fulfill({ status: 401, body: '{}' });
+      if (auth !== 'Bearer site-token-0123456789abcdef') return route.fulfill({ status: 401, body: '{}' });
       return json({ companion: { id: SID, name: 'Rook', open_definition: open, starting_scenarios_fragments: [{ message: frag('Beep!') }], image: { id: 'i1' } } });
     }
     if (url.includes('/api/v1/companion/definition')) {
       return json({ sections: [{ title: 'Companion Core', content: frag('Rook def') }] });
     }
     if (url.includes('/fake-site-call')) return json({});
+    if (url.includes('/api/v1/auth/sign_in_password')) {
+      const b = JSON.parse(route.request().postData() || '{}');
+      return b.handle === 'me' && b.password === 'pw' ? json({ token: 'site-token-0123456789abcdef' }) : route.fulfill({ status: 401, body: '{"error":{"message":"Wrong password"}}' });
+    }
     // The site's own page: makes one logged-in call the way the real app would.
-    return route.fulfill({ contentType: 'text/html', body: `<html><body><h1>page</h1><script>
-      setTimeout(() => fetch('/fake-site-call', { headers: { Authorization: 'Bearer site-token' } }), 300);
-    </script></body></html>` });
+    const pageJs = [
+      opts.storage ? `localStorage.setItem('other_token','wrongwrongwrongwrongwrong'); localStorage.setItem('sp-auth', JSON.stringify({ state: { user: { token: 'site-token-0123456789abcdef' } } }));` : '',
+      opts.noSiteCall ? '' : `setTimeout(() => fetch('/fake-site-call', { headers: { Authorization: 'Bearer site-token-0123456789abcdef' } }), 300);`,
+    ].join('\n');
+    return route.fulfill({ contentType: 'text/html', body: `<html><body><h1>page</h1><script>${pageJs}</script></body></html>` });
   });
-  await ctx.addInitScript(`window.unsafeWindow = window; ${SCRIPT}`);
+  const uw = opts.isolated ? '({ fetch: function () {}, XMLHttpRequest: null })' : 'window';
+  await ctx.addInitScript(`window.unsafeWindow = ${uw}; ${SCRIPT}`);
   const page = await ctx.newPage();
   const url = site === 'janitor'
     ? `https://janitorai.com/characters/${JID}_character-mira`
@@ -55,11 +62,22 @@ async function run(site, open) {
   await page.goto(url);
   const status = page.locator('#odcd-panel .s');
   await page.waitForFunction(() => { const s = document.querySelector('#odcd-panel .s'); return s && !/Checking/.test(s.textContent); }, null, { timeout: 15000 });
+  if (opts.login) {
+    await page.waitForSelector('#odcd-panel .lg:not([hidden])');
+    await page.fill('#odcd-panel input[name=h]', 'me');
+    await page.fill('#odcd-panel input[name=p]', 'pw');
+    await page.click('#odcd-panel .lg button');
+    await page.waitForFunction(() => /definition is open|Closed/.test(document.querySelector('#odcd-panel .s').textContent), null, { timeout: 15000 });
+  }
   const text = await status.textContent();
   const disabled = await page.locator('#odcd-panel [data-k=png]').isDisabled();
   let card = null;
+  if (process.env.DEBUG) console.log('status before click:', text, 'disabled:', disabled);
   if (open) {
-    const [dl] = await Promise.all([page.waitForEvent('download'), page.click('#odcd-panel [data-k=png]')]);
+    const dlP = page.waitForEvent('download', { timeout: 10000 }).catch(() => null);
+    await page.click('#odcd-panel [data-k=png]');
+    const dl = await dlP;
+    if (!dl) throw new Error('no download; panel says: ' + await status.textContent());
     card = C.readCardFromPng(fs.readFileSync(await dl.path()));
   }
   await browser.close();
@@ -83,4 +101,16 @@ async function run(site, open) {
   assert.equal(r.disabled, true); assert.match(r.text, /Closed definition/);
   assert.equal(r.defRequested, false, 'definition endpoint must never be called for a closed companion');
   console.log('ok saucepan closed ->', r.text, '| definition requested:', r.defRequested);
+
+  r = await run('saucepan', true, { isolated: true });
+  assert.equal(r.disabled, false); assert.equal(r.card.data.description, 'Rook def');
+  console.log('ok saucepan, script isolated from page (iPhone-like), page helper finds login ->', r.text);
+
+  r = await run('saucepan', true, { isolated: true, noSiteCall: true, storage: true });
+  assert.equal(r.disabled, false); assert.equal(r.card.data.description, 'Rook def');
+  console.log('ok saucepan, login found in site storage (after skipping a wrong one) ->', r.text);
+
+  r = await run('saucepan', true, { isolated: true, noSiteCall: true, login: true });
+  assert.equal(r.disabled, false); assert.equal(r.card.data.description, 'Rook def');
+  console.log('ok saucepan, nothing found -> login form -> download ->', r.text);
 })().catch((e) => { console.error(e); process.exit(1); });

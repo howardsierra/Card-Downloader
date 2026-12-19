@@ -47,6 +47,9 @@ The script's panel is sized for touch screens. On iOS, saved cards go to the Fil
    - ✅ **definition is open**: click **Download PNG** (or **JSON**).
    - 🔒 **closed definition**: nothing to download.
    - ⚠️ error: usually means you're not logged in. Log in, reload the page, and press **↻**.
+     On Saucepan, if the script still can't find your login, a small **Log in** form appears
+     in the panel. Your handle and password go only to saucepan.ai, and the script keeps the
+     login token it gets back in that site's storage, so you only do this once.
 3. In SillyTavern, open **Character Management → Import Character from File** and pick the PNG.
 
 All requests come from your own browser with your own login, at one character per click.
