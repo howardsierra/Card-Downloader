@@ -1,0 +1,10 @@
+{
+  "name": "card-downloader",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Userscript: download open-definition Janitor AI / Saucepan characters as SillyTavern cards",
+  "scripts": {
+    "test": "node --test test/core.test.js",
+    "test:browser": "node test/browser.e2e.js"
+  }
+}
