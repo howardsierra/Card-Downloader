@@ -21,6 +21,23 @@ A missing, false, or odd-looking flag (for example the string `"true"`) counts a
    Or create a new script in the manager and paste the file in.
 3. Log in to Janitor and/or Saucepan as you normally do.
 
+### On a phone
+
+The same script works on mobile. You only need a browser that can run userscripts:
+
+- **Android:** Firefox for Android with the **Violentmonkey** or **Tampermonkey** add-on.
+  Microsoft Edge for Android also accepts Tampermonkey.
+- **iPhone / iPad:** the free **Userscripts** Safari extension (by quoid) from the App Store, or
+  Tampermonkey for Safari. Turn the extension on under Settings → Safari → Extensions, then
+  allow it on janitorai.com and saucepan.ai.
+
+The script's panel is sized for touch screens. On iOS, saved cards go to the Files app
+(Downloads). From there, import them into SillyTavern.
+
+> Why not a GitHub Pages site? A page hosted on github.io isn't allowed to read janitorai.com
+> or saucepan.ai (browsers block cross-site reads), and it can't use your login there.
+> So it can't download cards by itself. The script has to run on the character page.
+
 ## Use
 
 1. Open a character page:

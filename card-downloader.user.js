@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Open-Definition Card Downloader (Janitor + Saucepan)
 // @namespace    https://github.com/howardsierra/card-downloader
-// @version      1.0.0
+// @version      1.1.0
 // @description  Adds a "Download card" button to Janitor AI and Saucepan character pages. It only works when the creator left the definition OPEN. Saves a SillyTavern-ready PNG (Character Card V2) or JSON.
 // @match        https://janitorai.com/*
 // @match        https://www.janitorai.com/*
@@ -530,9 +530,11 @@
       panel.id = 'odcd-panel';
       panel.innerHTML = `
         <style>
-          #odcd-panel{position:fixed;right:16px;bottom:16px;z-index:2147483647;font:13px/1.35 system-ui,sans-serif;
-            background:#1d1d24;color:#eee;border:1px solid #444;border-radius:10px;padding:10px 12px;box-shadow:0 4px 18px #0008;max-width:280px}
-          #odcd-panel button{font:inherit;margin:6px 6px 0 0;padding:6px 10px;border-radius:6px;border:1px solid #666;background:#3a3a48;color:#fff;cursor:pointer}
+          #odcd-panel{position:fixed;right:12px;bottom:calc(12px + env(safe-area-inset-bottom, 0px));z-index:2147483647;font:13px/1.35 system-ui,sans-serif;
+            background:#1d1d24;color:#eee;border:1px solid #444;border-radius:10px;padding:10px 12px;box-shadow:0 4px 18px #0008;
+            max-width:min(300px, calc(100vw - 24px));box-sizing:border-box}
+          #odcd-panel button{font:inherit;margin:6px 6px 0 0;padding:6px 10px;min-height:36px;min-width:44px;border-radius:6px;border:1px solid #666;background:#3a3a48;color:#fff;cursor:pointer;touch-action:manipulation}
+          @media (pointer:coarse){#odcd-panel{font-size:15px}#odcd-panel button{min-height:44px;padding:8px 14px}}
           #odcd-panel button:disabled{opacity:.45;cursor:not-allowed}
           #odcd-panel .t{font-weight:600;margin-bottom:2px}
           #odcd-panel .s{opacity:.85;word-wrap:break-word}
