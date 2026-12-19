@@ -10,9 +10,29 @@ For closed bots the button stays disabled, and no definition request is made.
 | Site | How "open" is checked |
 |---|---|
 | Janitor AI | `GET /hampter/characters/<id>` must return `showdefinition: true` |
-| Saucepan | `GET /api/v2/companions/<id>` must return `open_definition: true`. Only then does the script call the definition endpoint. |
+| Saucepan | `GET /api/v2/companions/<id>` must say at least part of the definition is open (see below). Only then does the script call the definition endpoint. |
 
 A missing, false, or odd-looking flag (for example the string `"true"`) counts as closed.
+
+### Saucepan "Partially Open" definitions
+
+Saucepan lets creators hide individual parts of a definition. The companion data has a
+`hidden_fields` number in which each bit hides one part:
+
+| Bit | Part | Goes into the card as |
+|---|---|---|
+| 16 | Companion Core | description |
+| 8 | Example Dialogue | example messages |
+| 4 | Advanced Prompt | system prompt |
+| 2 | Response Formatting Instructions | post-history instructions |
+
+No bits set means fully open, and all four set means closed. Anything in between is
+partially open (Saucepan shows "Partially Open" or "Mostly Closed"). For those, the panel
+shows 🟡 and lists what you'll get and what's hidden. The card contains only the open parts,
+plus greetings. A hidden part is never saved, even if the server happens to send its text.
+The card's creator notes start with a line naming the hidden parts, and
+`extensions.source.hidden_sections` lists them too. This follows the same rule Saucepan's own
+page uses to decide which parts to show.
 
 ## Install
 

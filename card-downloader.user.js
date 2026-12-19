@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Open-Definition Card Downloader (Janitor + Saucepan)
 // @namespace    https://github.com/howardsierra/card-downloader
-// @version      1.2.0
+// @version      1.3.0
 // @description  Adds a "Download card" button to Janitor AI and Saucepan character pages. It only works when the creator left the definition OPEN. Saves a SillyTavern-ready PNG (Character Card V2) or JSON.
 // @match        https://janitorai.com/*
 // @match        https://www.janitorai.com/*
@@ -20,7 +20,8 @@
  *
  *   Janitor  : GET /hampter/characters/<id>. A card is used only if `showdefinition === true`.
  *   Saucepan : GET /api/v2/companions/<id>. The definition endpoint is called only
- *              after that response says `open_definition === true`.
+ *              when its `hidden_fields` (or `open_definition`) says at least part of
+ *              the definition is open. Parts the creator hid are left out of the card.
  *
  * A missing, false, or ambiguous flag counts as closed. In that case the button
  * stays disabled and no definition request is made.
@@ -156,8 +157,47 @@
 
   // ---------- Saucepan ----------
 
+  // Saucepan's "Definition Visibility" setting is a bitmask called `hidden_fields`.
+  // Each bit hides one part of the definition (these values come from Saucepan's
+  // own web page code):
+  const SAUCEPAN_SECTIONS = [
+    { title: 'Companion Core', flag: 16 },
+    { title: 'Example Dialogue', flag: 8 },
+    { title: 'Advanced Prompt', flag: 4 },
+    { title: 'Response Formatting Instructions', flag: 2 },
+  ];
+  const SAUCEPAN_ALL_HIDDEN = 16 | 8 | 4 | 2;
+
+  /**
+   * Work out which parts of a Saucepan definition the creator left open, using
+   * the same rule as Saucepan's own page:
+   *   no bits set        -> "open"
+   *   all four bits set  -> "closed"
+   *   anything between   -> "partial" (Saucepan calls it "Partially Open" or "Mostly Closed")
+   * If the site doesn't say clearly, or its two flags disagree, the stricter answer wins.
+   */
+  function saucepanVisibility(companion) {
+    const closed = { mode: 'closed', open: [], hidden: SAUCEPAN_SECTIONS.map((x) => x.title) };
+    if (!companion) return closed;
+    let hf;
+    if (typeof companion.hidden_fields === 'number' && Number.isInteger(companion.hidden_fields) && companion.hidden_fields >= 0) {
+      hf = companion.hidden_fields & 31;
+      // The two flags disagree (bits say open, open_definition says not): treat as closed.
+      if (hf === 0 && companion.open_definition === false) hf = SAUCEPAN_ALL_HIDDEN;
+    } else if (companion.open_definition === true) {
+      hf = 0;
+    } else {
+      return closed; // false, missing, or unclear
+    }
+    const open = SAUCEPAN_SECTIONS.filter((x) => (hf & x.flag) === 0).map((x) => x.title);
+    const hidden = SAUCEPAN_SECTIONS.filter((x) => (hf & x.flag) !== 0).map((x) => x.title);
+    if (!open.length) return closed;
+    return { mode: hidden.length ? 'partial' : 'open', open, hidden };
+  }
+
+  /** Fully open (every part of the definition). */
   function isSaucepanDefinitionOpen(companion) {
-    return !!companion && companion.open_definition === true;
+    return saucepanVisibility(companion).mode === 'open';
   }
 
   // Saucepan's web client sends prose as shuffled fragments mixed with decoys.
@@ -189,16 +229,23 @@
    * Build a Character Card V2 from Saucepan's companion detail plus its definition.
    * Throws ClosedDefinitionError unless `companion.open_definition === true`.
    */
+  /**
+   * Build a Character Card V2 from Saucepan's companion detail plus its definition.
+   * Fully open: everything. Partially open: only the parts the creator left open.
+   * A part the creator hid is never put in the card, even if the server sent its text.
+   * Throws ClosedDefinitionError for closed definitions.
+   */
   function buildSaucepanCard(companion, definition, sourceUrl) {
-    if (!isSaucepanDefinitionOpen(companion)) {
+    const vis = saucepanVisibility(companion);
+    if (vis.mode === 'closed') {
       throw new ClosedDefinitionError('This Saucepan companion has a closed definition. Skipping it.');
     }
     const sections = {};
     for (const s of (definition && Array.isArray(definition.sections) ? definition.sections : [])) {
-      if (s && s.title) sections[s.title] = assembleFragments(s.content);
+      if (s && s.title && vis.open.includes(s.title)) sections[s.title] = str(assembleFragments(s.content)).trim();
     }
-    const core = str(sections['Companion Core']).trim();
-    if (!core) {
+    const core = sections['Companion Core'] || '';
+    if (vis.mode === 'open' && !core) {
       throw new Error('The definition is marked open, but Saucepan returned no "Companion Core" text.');
     }
 
@@ -206,6 +253,15 @@
     for (const sc of (Array.isArray(companion.starting_scenarios_fragments) ? companion.starting_scenarios_fragments : [])) {
       const text = assembleFragments(sc && sc.message);
       if (isRealText(text)) greetings.push(text);
+    }
+
+    if (vis.mode === 'partial' && !Object.values(sections).some(Boolean) && !greetings.length) {
+      throw new Error(`The open parts (${vis.open.join(', ')}) came back empty from Saucepan, so there's nothing to save.`);
+    }
+
+    let notes = assembleFragments(companion.full_description_fragments) || str(companion.short_description);
+    if (vis.mode === 'partial') {
+      notes = `[Partially open definition. Hidden by the creator, so not included: ${vis.hidden.join(', ')}.]\n\n${notes}`.trim();
     }
 
     return {
@@ -217,10 +273,10 @@
         personality: '',
         scenario: '',
         first_mes: greetings[0] || '',
-        mes_example: str(sections['Example Dialogue']).trim(),
-        creator_notes: assembleFragments(companion.full_description_fragments) || str(companion.short_description),
-        system_prompt: str(sections['Advanced Prompt']).trim(),
-        post_history_instructions: str(sections['Response Formatting Instructions']).trim(),
+        mes_example: sections['Example Dialogue'] || '',
+        creator_notes: notes,
+        system_prompt: sections['Advanced Prompt'] || '',
+        post_history_instructions: sections['Response Formatting Instructions'] || '',
         alternate_greetings: greetings.slice(1),
         tags: uniq(tagNames(companion.tags)),
         creator: str(companion.author_handle),
@@ -232,6 +288,8 @@
             url: sourceUrl || (companion.id ? `${SAUCEPAN_ORIGIN}/companion/${companion.id}` : ''),
             creator_id: str(companion.author_id),
             tagline: str(companion.short_description),
+            definition: vis.mode,
+            hidden_sections: vis.hidden,
             downloaded_at: new Date().toISOString(),
           },
         },
@@ -345,7 +403,7 @@
   const Core = {
     ClosedDefinitionError, parseCharacterUrl, decodeEntities,
     isJanitorDefinitionOpen, buildJanitorCard, janitorAvatarUrl,
-    isSaucepanDefinitionOpen, assembleFragments, fragmentProof, buildSaucepanCard, saucepanAvatarUrl,
+    isSaucepanDefinitionOpen, saucepanVisibility, assembleFragments, fragmentProof, buildSaucepanCard, saucepanAvatarUrl,
     crc32, embedCardInPng, readCardFromPng, safeFilename,
   };
 
@@ -604,7 +662,8 @@
       }
       const res = await getJson(`/api/v2/companions/${encodeURIComponent(target.id)}`, 'saucepan');
       const companion = res && (res.companion || res);
-      return { open: C.isSaucepanDefinitionOpen(companion), name: companion && (companion.name || companion.display_name), companion };
+      const vis = C.saucepanVisibility(companion);
+      return { open: vis.mode !== 'closed', vis, name: companion && (companion.name || companion.display_name), companion };
     }
 
     // --- Step 2: build the card. This runs only after step 1 said "open". ---
@@ -731,7 +790,9 @@
         const info = await inspect(target);
         if (current !== key) return;
         state = { target, info };
-        if (info.open) setStatus(`✅ "${info.name || 'Character'}": the definition is open.`, true);
+        if (info.vis && info.vis.mode === 'partial') {
+          setStatus(`🟡 "${info.name || 'Character'}": partially open. You'll get: ${info.vis.open.join(', ')} (plus greetings). Hidden by the creator: ${info.vis.hidden.join(', ')}.`, true);
+        } else if (info.open) setStatus(`✅ "${info.name || 'Character'}": the definition is open.`, true);
         else setStatus('🔒 Closed definition. Downloading is disabled for this character.', false);
       } catch (e) {
         if (current !== key) return;

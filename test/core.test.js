@@ -155,3 +155,56 @@ test('safe filenames', () => {
   assert.equal(C.safeFilename('A/B:C*?'), 'A_B_C_');
   assert.equal(C.safeFilename(''), 'character');
 });
+
+// ---------- Saucepan: partially open ----------
+
+test('Saucepan visibility follows the hidden_fields bits', () => {
+  const v = (c) => C.saucepanVisibility(c);
+  assert.equal(v({ hidden_fields: 0 }).mode, 'open');
+  assert.equal(v({ hidden_fields: 1 }).mode, 'open'); // bit 1 isn't a definition part
+  assert.equal(v({ hidden_fields: 30 }).mode, 'closed');
+  assert.equal(v({ hidden_fields: 31 }).mode, 'closed');
+  assert.deepEqual(v({ hidden_fields: 28 }), { mode: 'partial', open: ['Response Formatting Instructions'], hidden: ['Companion Core', 'Example Dialogue', 'Advanced Prompt'] });
+  assert.deepEqual(v({ hidden_fields: 16 }).hidden, ['Companion Core']);
+  // Without hidden_fields, fall back to open_definition, as Saucepan's page does.
+  assert.equal(v({ open_definition: true }).mode, 'open');
+  assert.equal(v({ open_definition: false }).mode, 'closed');
+  assert.equal(v({}).mode, 'closed');
+  // Unclear or contradictory values: the stricter answer wins.
+  assert.equal(v({ hidden_fields: '0', open_definition: false }).mode, 'closed');
+  assert.equal(v({ hidden_fields: 0, open_definition: false }).mode, 'closed');
+  assert.equal(v({ hidden_fields: -1 }).mode, 'closed');
+  assert.equal(v(null).mode, 'closed');
+});
+
+const fullDef = {
+  sections: [
+    { title: 'Companion Core', content: scramble(['Secret ', 'core ', 'text']) },
+    { title: 'Example Dialogue', content: scramble(['{{char}}: ', 'Beep', '.']) },
+    { title: 'Advanced Prompt', content: 'Secret prompt' },
+    { title: 'Response Formatting Instructions', content: 'Use short replies.' },
+  ],
+};
+
+test('Saucepan partial: hidden parts stay out even if the server sent them', () => {
+  // Core (16) and Advanced Prompt (4) hidden.
+  const card = C.buildSaucepanCard({ ...saucepanOpen, open_definition: false, hidden_fields: 20 }, fullDef);
+  assert.equal(card.data.description, '');
+  assert.equal(card.data.system_prompt, '');
+  assert.equal(card.data.mes_example, '{{char}}: Beep.');
+  assert.equal(card.data.post_history_instructions, 'Use short replies.');
+  assert.equal(card.data.first_mes, 'First greet!');
+  assert.doesNotMatch(JSON.stringify(card), /Secret/);
+  assert.match(card.data.creator_notes, /^\[Partially open definition\. Hidden by the creator, so not included: Companion Core, Advanced Prompt\.\]/);
+  assert.equal(card.data.extensions.source.definition, 'partial');
+  assert.deepEqual(card.data.extensions.source.hidden_sections, ['Companion Core', 'Advanced Prompt']);
+});
+
+test('Saucepan partial: nothing usable is an error', () => {
+  const c = { ...saucepanOpen, hidden_fields: 28, starting_scenarios_fragments: [] };
+  assert.throws(() => C.buildSaucepanCard(c, { sections: [] }), /came back empty/);
+});
+
+test('Saucepan closed by bits is refused', () => {
+  assert.throws(() => C.buildSaucepanCard({ ...saucepanOpen, hidden_fields: 30 }, fullDef), C.ClosedDefinitionError);
+});

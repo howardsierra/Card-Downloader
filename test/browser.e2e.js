@@ -36,10 +36,16 @@ async function run(site, open, opts = {}) {
     }
     if (url.includes(`/api/v2/companions/${SID}`)) {
       if (auth !== 'Bearer site-token-0123456789abcdef') return route.fulfill({ status: 401, body: '{}' });
-      return json({ companion: { id: SID, name: 'Rook', open_definition: open, starting_scenarios_fragments: [{ message: frag('Beep!') }], image: { id: 'i1' } } });
+      const comp = { id: SID, name: 'Rook', open_definition: open, starting_scenarios_fragments: [{ message: frag('Beep!') }], image: { id: 'i1' } };
+      if (opts.hiddenFields !== undefined) comp.hidden_fields = opts.hiddenFields;
+      return json({ companion: comp });
     }
     if (url.includes('/api/v1/companion/definition')) {
-      return json({ sections: [{ title: 'Companion Core', content: frag('Rook def') }] });
+      return json({ sections: [
+        { title: 'Companion Core', content: frag(opts.hiddenFields ? 'SECRET core' : 'Rook def') },
+        { title: 'Example Dialogue', content: frag('{{char}}: Beep.') },
+        { title: 'Advanced Prompt', content: frag('SECRET prompt') },
+      ] });
     }
     if (url.includes('/fake-site-call')) return json({});
     if (url.includes('/api/v1/auth/sign_in_password')) {
@@ -73,7 +79,7 @@ async function run(site, open, opts = {}) {
   const disabled = await page.locator('#odcd-panel [data-k=png]').isDisabled();
   let card = null;
   if (process.env.DEBUG) console.log('status before click:', text, 'disabled:', disabled);
-  if (open) {
+  if (open || opts.hiddenFields === 20) {
     const dlP = page.waitForEvent('download', { timeout: 10000 }).catch(() => null);
     await page.click('#odcd-panel [data-k=png]');
     const dl = await dlP;
@@ -101,6 +107,17 @@ async function run(site, open, opts = {}) {
   assert.equal(r.disabled, true); assert.match(r.text, /Closed definition/);
   assert.equal(r.defRequested, false, 'definition endpoint must never be called for a closed companion');
   console.log('ok saucepan closed ->', r.text, '| definition requested:', r.defRequested);
+
+  r = await run('saucepan', false, { hiddenFields: 20 });
+  assert.match(r.text, /partially open/); assert.equal(r.disabled, false);
+  assert.equal(r.card.data.description, ''); assert.equal(r.card.data.system_prompt, '');
+  assert.equal(r.card.data.mes_example, '{{char}}: Beep.'); assert.equal(r.card.data.first_mes, 'Beep!');
+  assert.doesNotMatch(JSON.stringify(r.card), /SECRET/);
+  console.log('ok saucepan partial (Core + Advanced Prompt hidden) ->', r.text);
+
+  r = await run('saucepan', false, { hiddenFields: 30 });
+  assert.match(r.text, /Closed definition/); assert.equal(r.defRequested, false);
+  console.log('ok saucepan all four parts hidden -> closed, definition requested:', r.defRequested);
 
   r = await run('saucepan', true, { isolated: true });
   assert.equal(r.disabled, false); assert.equal(r.card.data.description, 'Rook def');
